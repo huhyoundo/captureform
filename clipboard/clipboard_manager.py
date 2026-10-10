@@ -370,7 +370,8 @@ class ClipboardManager(QObject):
             # Check text FIRST - avoids misclassifying rich-text copies as images
             if mime.hasText():
                 text = clipboard.text()
-                _log.debug("clipboard text: %s (last: %s)", text[:80] if text else "", self._last_text[:80] if self._last_text else "")
+                # Never write clipboard contents to the log (passwords, tokens).
+                _log.debug("clipboard text changed (%d chars)", len(text or ""))
                 if text and text != self._last_text:
                     # Auto-enrich file:/// URLs with CF_HDROP for Explorer paste
                     if self._try_enrich_file_url(text):

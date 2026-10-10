@@ -7,6 +7,7 @@ import sys
 import tempfile
 import threading
 import time
+import logging
 import wave
 from pathlib import Path
 
@@ -15,6 +16,8 @@ from PyQt6.QtCore import QObject, QRect, Qt, QTimer, pyqtSignal
 
 from capture.input_overlay import InputTracker, draw_overlays
 from capture.screen_capture import ScreenCaptureService
+
+_log = logging.getLogger(__name__)
 
 
 class RegionRecordingSession(QObject):
@@ -59,6 +62,7 @@ class RegionRecordingSession(QObject):
         self._audio_stop_event = threading.Event()
         self._mp4_thread: threading.Thread | None = None
         self._mp4_saving = False
+        self._finalizing = False
 
     @property
     def is_running(self) -> bool:
@@ -210,6 +214,10 @@ class RegionRecordingSession(QObject):
         finally:
             self._capturing_frame = False
 
+    @property
+    def is_finalizing(self) -> bool:
+        return self._finalizing
+
     def _finalize_recording(self) -> None:
         if not self._frame_paths:
             self._cleanup_tmp_dir()
@@ -218,36 +226,66 @@ class RegionRecordingSession(QObject):
 
         self._output_path.parent.mkdir(parents=True, exist_ok=True)
         elapsed = self._recorded_elapsed or max(0.0, time.perf_counter() - self._started_at)
-        frame_duration_ms = max(1, int(round((elapsed / max(1, len(self._frame_paths))) * 1000.0)))
+        # Encode off the GUI thread: a long recording used to freeze the app
+        # for many seconds and hold every frame in memory (3 GB at 40 s).
+        self._finalizing = True
+        threading.Thread(target=self._gif_worker, args=(elapsed,), name="callcap-gif", daemon=True).start()
 
-        first_image: Image.Image | None = None
-        append_images: list[Image.Image] = []
-
+    def _gif_worker(self, elapsed: float) -> None:
+        frames = list(self._frame_paths)
         try:
-            first_image = Image.open(self._frame_paths[0])
-            for frame_path in self._frame_paths[1:]:
-                append_images.append(Image.open(frame_path))
-
-            first_image.save(
-                str(self._output_path),
-                save_all=True,
-                append_images=append_images,
-                duration=frame_duration_ms,
-                loop=0,
-                optimize=False,
-                disposal=2,
-            )
+            try:
+                self._encode_gif_ffmpeg(frames, elapsed)
+            except Exception as exc:  # ffmpeg missing or failed: stream through Pillow
+                _log.warning("ffmpeg GIF encode failed (%s); using Pillow fallback", exc)
+                self._encode_gif_pillow(frames, elapsed)
         except Exception as exc:
-            self._cleanup_tmp_dir()
+            _log.exception("GIF encode failed")
+            self._finalizing = False
             self.failed.emit(f"Failed to save recording: {exc}")
             return
-        finally:
-            if first_image is not None:
-                first_image.close()
-            for image in append_images:
-                image.close()
+        self._finalizing = False
+        self.finished.emit(str(self._output_path), len(frames), elapsed)
 
-        self.finished.emit(str(self._output_path), len(self._frame_paths), elapsed)
+    def _encode_gif_ffmpeg(self, frames: list[Path], elapsed: float) -> None:
+        """Stream the PNG frames through ffmpeg: constant memory, any length."""
+        if self._tmp_dir is None:
+            raise RuntimeError("Temporary recording directory is not available.")
+        fps = len(frames) / elapsed if elapsed > 0 else float(self._fps)
+        fps = max(1.0, min(60.0, fps))
+        cmd = [
+            str(self._resolve_ffmpeg_exe()), "-y", "-loglevel", "error",
+            "-framerate", f"{fps:.6f}",
+            "-i", str(self._tmp_dir / "frame_%06d.png"),
+            "-frames:v", str(len(frames)),
+            "-vf", "split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle",
+            "-loop", "0",
+            str(self._output_path),
+        ]
+        run_kwargs: dict[str, object] = {"check": True, "capture_output": True, "stdin": subprocess.DEVNULL}
+        run_kwargs.update(self._hidden_subprocess_kwargs())
+        subprocess.run(cmd, **run_kwargs)
+        if not self._output_path.exists() or self._output_path.stat().st_size == 0:
+            raise RuntimeError("ffmpeg produced no GIF")
+
+    def _encode_gif_pillow(self, frames: list[Path], elapsed: float) -> None:
+        """Fallback: one frame in memory at a time, every file closed right away."""
+        frame_duration_ms = max(1, int(round((elapsed / max(1, len(frames))) * 1000.0)))
+
+        def load(path: Path) -> Image.Image:
+            with Image.open(path) as im:
+                return im.convert("RGB")
+
+        first = load(frames[0])
+        first.save(
+            str(self._output_path),
+            save_all=True,
+            append_images=(load(p) for p in frames[1:]),
+            duration=frame_duration_ms,
+            loop=0,
+            optimize=False,
+            disposal=2,
+        )
 
     def save_as_mp4(self, output_path: Path) -> None:
         if not self.has_frames:
@@ -414,7 +452,7 @@ class RegionRecordingSession(QObject):
         raise RuntimeError("FFmpeg executable was not found.")
 
     def cleanup(self) -> None:
-        if self._mp4_saving:
+        if self._mp4_saving or self._finalizing:
             return
         self._cleanup_tmp_dir()
 

@@ -8,17 +8,60 @@ import sys
 import time
 from pathlib import Path
 
-logging.basicConfig(
-    filename=os.path.join(os.path.expanduser("~"), "callcap_debug.log"),
-    level=logging.DEBUG,
-    format="%(asctime)s %(name)s %(levelname)s %(message)s",
-)
+import faulthandler
+import threading
+import traceback
+from logging.handlers import RotatingFileHandler
+
+_LOG_PATH = os.path.join(os.path.expanduser("~"), "callcap_debug.log")
+_handler = RotatingFileHandler(_LOG_PATH, maxBytes=5_000_000, backupCount=2, encoding="utf-8")
+_handler.setFormatter(logging.Formatter("%(asctime)s %(name)s %(levelname)s %(message)s"))
+logging.basicConfig(level=logging.INFO, handlers=[_handler])
+logging.getLogger("urllib3").setLevel(logging.WARNING)
 
 if getattr(sys, "frozen", False):
     if sys.stdout is None:
         sys.stdout = open(os.devnull, "w", encoding="utf-8")
     if sys.stderr is None:
         sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
+
+def _install_crash_guards() -> None:
+    """Keep Callcap alive on stray Python errors and record what happened.
+
+    PyQt6 calls qFatal() (abort, exit 0xC0000409) when a Python exception
+    escapes a slot or a Qt virtual such as closeEvent, unless sys.excepthook
+    has been replaced. In the frozen app stderr goes to devnull, so those
+    crashes left no trace at all. This hook logs the traceback instead and
+    lets the event loop continue.
+    """
+    crash_log = logging.getLogger("callcap.crash")
+
+    def excepthook(exc_type, exc, tb):
+        crash_log.error(
+            "Unhandled exception (Callcap kept running):\n%s",
+            "".join(traceback.format_exception(exc_type, exc, tb)),
+        )
+
+    def thread_excepthook(args) -> None:
+        crash_log.error(
+            "Unhandled exception in thread %s:\n%s",
+            getattr(args.thread, "name", "?"),
+            "".join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback)),
+        )
+
+    sys.excepthook = excepthook
+    threading.excepthook = thread_excepthook
+    try:
+        # Native crashes (not Python exceptions) still end the process; at
+        # least leave their stack in a file.
+        crash_file = open(os.path.join(os.path.expanduser("~"), "callcap_crash.log"), "a", encoding="utf-8")
+        faulthandler.enable(file=crash_file, all_threads=True)
+    except OSError:
+        pass
+
+
+_install_crash_guards()
 
 from PyQt6.QtCore import QObject, QThread, QTimer, pyqtSignal, pyqtSlot, QRect, Qt
 from PyQt6.QtGui import QImage
@@ -306,7 +349,7 @@ class CallcapController(QObject):
         if self._is_recording():
             return "녹화 중입니다. 먼저 Stop을 누르세요."
         if self._is_saving_mp4():
-            return "MP4 저장 중입니다. 잠시 기다려 주세요."
+            return "녹화 파일을 저장하는 중입니다. 잠시 기다려 주세요."
         if self._is_scrolling():
             return "스크롤 캡처 중입니다. 먼저 Stop을 누르세요."
         return None
@@ -903,7 +946,7 @@ class CallcapController(QObject):
 
     def _cleanup_recorder(self) -> None:
         if self.region_recorder is not None:
-            if self.region_recorder.is_saving_mp4:
+            if self.region_recorder.is_saving_mp4 or self.region_recorder.is_finalizing:
                 return
             self.region_recorder.cleanup()
             self.region_recorder.deleteLater()
@@ -994,7 +1037,10 @@ class CallcapController(QObject):
         return self.region_recorder is not None and self.region_recorder.is_running
 
     def _is_saving_mp4(self) -> bool:
-        return self.region_recorder is not None and self.region_recorder.is_saving_mp4
+        # Covers the GIF encode too: both run in background threads that
+        # still read the frame folder, so nothing may clean it up meanwhile.
+        rec = self.region_recorder
+        return rec is not None and (rec.is_saving_mp4 or rec.is_finalizing)
 
     @pyqtSlot()
     def toggle_clipboard_history(self) -> None:
@@ -1275,6 +1321,16 @@ def main() -> int:
     if getattr(sys, "frozen", False):
         os.chdir(os.path.dirname(sys.executable))
     configure_ffmpeg_env()
+
+    from PyQt6.QtCore import QtMsgType, qInstallMessageHandler
+
+    qt_log = logging.getLogger("qt")
+
+    def _qt_message(mode, _context, message) -> None:
+        if mode in (QtMsgType.QtWarningMsg, QtMsgType.QtCriticalMsg, QtMsgType.QtFatalMsg):
+            qt_log.warning("%s: %s", mode.name, message)
+
+    qInstallMessageHandler(_qt_message)
 
     app = QApplication(sys.argv)
     QApplication.setQuitOnLastWindowClosed(False)

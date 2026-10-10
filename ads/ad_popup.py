@@ -9,7 +9,6 @@ from urllib.error import URLError
 from PyQt6.QtCore import (
     QByteArray,
     QRect,
-    QSize,
     Qt,
     QThread,
     QTimer,
@@ -19,7 +18,6 @@ from PyQt6.QtCore import (
 from PyQt6.QtGui import (
     QColor,
     QCursor,
-    QFont,
     QLinearGradient,
     QMouseEvent,
     QPainter,
@@ -62,6 +60,17 @@ _AUTO_CLOSE_MS = 15_000
 # ---------------------------------------------------------------------------
 # Background image loader
 # ---------------------------------------------------------------------------
+
+# Loader threads are kept alive here until they finish. If the popup closed
+# first and its reference was the last one, Python would destroy a running
+# QThread, which Qt treats as fatal and aborts the whole app.
+_LIVE_LOADERS: set = set()
+
+
+def _release_loader(loader: "QThread") -> None:
+    loader.wait(2000)
+    _LIVE_LOADERS.discard(loader)
+
 
 class _ImageLoaderThread(QThread):
     loaded = pyqtSignal(bytes)
@@ -265,11 +274,18 @@ class AdPopupWindow(QDialog):
         if not self._image_url:
             self._banner.set_failed()
             return
-        self._image_loader = _ImageLoaderThread(self._image_url)
-        self._image_loader.loaded.connect(self._on_image_loaded)
-        self._image_loader.failed.connect(self._on_image_failed)
-        self._image_loader.finished.connect(self._image_loader.deleteLater)
-        self._image_loader.start()
+        loader = _ImageLoaderThread(self._image_url)
+        loader.loaded.connect(self._on_image_loaded)
+        loader.failed.connect(self._on_image_failed)
+        loader.finished.connect(self._on_loader_finished)
+        loader.finished.connect(lambda ld=loader: _release_loader(ld))
+        _LIVE_LOADERS.add(loader)
+        self._image_loader = loader
+        loader.start()
+
+    @pyqtSlot()
+    def _on_loader_finished(self) -> None:
+        self._image_loader = None
 
     @pyqtSlot(bytes)
     def _on_image_loaded(self, data: bytes) -> None:
@@ -363,7 +379,9 @@ class AdPopupWindow(QDialog):
     # -- Cleanup ------------------------------------------------------------
 
     def closeEvent(self, event) -> None:
-        if self._image_loader is not None and self._image_loader.isRunning():
-            self._image_loader.quit()
-            self._image_loader.wait(500)
+        # 1.2.3 crashed here: the loader had already been deleted via
+        # deleteLater, isRunning() raised RuntimeError inside a Qt virtual,
+        # and PyQt6 aborts the process on that. The loader now outlives the
+        # popup on its own (see _LIVE_LOADERS); just drop our reference.
+        self._image_loader = None
         super().closeEvent(event)
