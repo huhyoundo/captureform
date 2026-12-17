@@ -312,6 +312,9 @@ class CallcapController(QObject):
         file_path = get_file_from_clipboard()
         if not file_path:
             return
+        # Put the real file on the clipboard (CF_HDROP only) so Ctrl+V pastes the
+        # file itself in KakaoTalk and other apps, not a file:/// URL string.
+        self.clipboard.copy_file(file_path)
         open_file_in_explorer(file_path)
 
     @pyqtSlot(str)

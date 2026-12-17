@@ -191,6 +191,36 @@ class ClipboardManager(QObject):
             text=str(file_path),
         ))
 
+    def copy_file(self, file_path: Path | str) -> bool:
+        """Copy the actual file to the clipboard as a real Windows file.
+
+        Sets ONLY CF_HDROP (the format Explorer uses for a file copy) and no
+        ``file:///`` text, so Ctrl+V in KakaoTalk and other apps attaches the
+        file itself instead of pasting a URL string. Returns True on success.
+
+        Qt's ``setUrls`` writes both CF_HDROP and a ``file:///`` text form, and
+        some apps paste the text; this bypasses that by writing the clipboard
+        directly. Falls back to the Qt path if CF_HDROP can't be set.
+        """
+        path = str(file_path)
+        ok = self._set_cf_hdrop(path)
+        if not ok:
+            self.copy_file_path(path)
+            return False
+        # A plain file copy, not a restorable capture.
+        self._own_copy = None
+        self._last_text = ""
+        self._last_image_hash = ""
+        # Stop the clipboard monitor from re-enriching the file:/// text that Qt
+        # may synthesize when it reads our CF_HDROP back.
+        self._last_enriched_path = str(Path(path))
+        self._add_entry(ClipboardEntry(
+            entry_type="text",
+            timestamp=datetime.now(),
+            text=path,
+        ))
+        return True
+
     def copy_text(self, text: str) -> None:
         self._suppress_count += 1
         clipboard = QApplication.clipboard()
@@ -237,32 +267,49 @@ class ClipboardManager(QObject):
 
     @staticmethod
     def _set_cf_hdrop(file_path: str) -> bool:
-        """Set CF_HDROP on the Windows clipboard using win32clipboard."""
+        """Set CF_HDROP (a real file copy) on the Windows clipboard.
+
+        OpenClipboard fails with ERROR_ACCESS_DENIED whenever another window
+        (Qt right after setMimeData, Explorer, the clipboard viewer) holds the
+        clipboard for a moment, so the open is retried a few times. Writing only
+        CF_HDROP via EmptyClipboard also drops the file:/// URL formats Qt adds,
+        which is what made KakaoTalk paste a URL string instead of the file.
+        """
         import struct
         try:
             import win32clipboard
         except ImportError:
             _log.error("win32clipboard not available")
             return False
-        try:
-            path_w = file_path.replace("/", "\\")
-            encoded = path_w.encode("utf-16-le") + b"\x00\x00"
-            encoded += b"\x00\x00"
-            dropfiles = struct.pack("IiiII", 20, 0, 0, 0, 1)
-            data = dropfiles + encoded
 
-            win32clipboard.OpenClipboard()
-            win32clipboard.EmptyClipboard()
-            win32clipboard.SetClipboardData(win32clipboard.CF_HDROP, data)
-            win32clipboard.CloseClipboard()
-            return True
-        except Exception as e:
-            _log.error("win32clipboard CF_HDROP failed: %s", e)
+        path_w = file_path.replace("/", "\\")
+        encoded = path_w.encode("utf-16-le") + b"\x00\x00"
+        encoded += b"\x00\x00"
+        dropfiles = struct.pack("IiiII", 20, 0, 0, 0, 1)
+        data = dropfiles + encoded
+
+        last_err: Exception | None = None
+        for _ in range(12):
             try:
-                win32clipboard.CloseClipboard()
-            except Exception:
-                pass
-            return False
+                win32clipboard.OpenClipboard()
+            except Exception as e:  # clipboard busy; back off and retry
+                last_err = e
+                time.sleep(0.03)
+                continue
+            try:
+                win32clipboard.EmptyClipboard()
+                win32clipboard.SetClipboardData(win32clipboard.CF_HDROP, data)
+                return True
+            except Exception as e:
+                last_err = e
+                return False
+            finally:
+                try:
+                    win32clipboard.CloseClipboard()
+                except Exception:
+                    pass
+        _log.error("win32clipboard CF_HDROP failed after retries: %s", last_err)
+        return False
 
     def _try_enrich_file_url(self, text: str) -> bool:
         """Detect file:/// URLs and schedule CF_HDROP via deferred call."""
