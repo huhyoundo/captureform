@@ -15,6 +15,8 @@ from PyQt6.QtGui import (
     QCursor,
     QGuiApplication,
     QImage,
+    QKeySequence,
+    QShortcut,
     QUndoStack,
 )
 from PyQt6.QtWidgets import (
@@ -54,11 +56,20 @@ from capture_editor.items.mosaic_item import (
 from capture_editor.items.shape_item import ShapeItem
 from capture_editor.items.text_item import TextItem
 from capture_editor.tools.arrow_tool import ArrowTool
+from capture_editor.tools.liquify_tool import MODE_PUSH, MODE_RESTORE, LiquifyTool
 from capture_editor.tools.mosaic_tool import MosaicTool
 from capture_editor.tools.shape_tool import ShapeTool
 from capture_editor.tools.spotlight_tool import SpotlightTool
 from capture_editor.tools.text_tool import TextTool
 from capture_editor.utils.export import copy_to_clipboard, export_scene_to_image
+from capture_editor.utils.liquify import (
+    DEFAULT_BRUSH_SIZE,
+    DEFAULT_STRENGTH,
+    MAX_BRUSH_SIZE,
+    MAX_STRENGTH,
+    MIN_BRUSH_SIZE,
+    MIN_STRENGTH,
+)
 
 
 class EditorWindow(QMainWindow):
@@ -118,6 +129,11 @@ class EditorWindow(QMainWindow):
         self.btn_spotlight = QPushButton("Focus")
         self.btn_mosaic = QPushButton("Mosaic")
         self.btn_mosaic.setToolTip("드래그한 부분을 모자이크 처리합니다")
+        self.btn_liquify = QPushButton("Liquify")
+        self.btn_liquify.setToolTip(
+            "픽셀 유동화: 드래그한 방향으로 사진을 밀어 모양을 바꿉니다 (예: 눈꼬리 내리기)\n"
+            "[ ] 키로 브러시 크기 조절"
+        )
 
         for btn in [
             self.btn_arrow,
@@ -125,6 +141,7 @@ class EditorWindow(QMainWindow):
             self.btn_text,
             self.btn_spotlight,
             self.btn_mosaic,
+            self.btn_liquify,
         ]:
             btn.setCheckable(True)
             btn.setProperty("class", "tool-btn")
@@ -148,6 +165,25 @@ class EditorWindow(QMainWindow):
         prop_layout = QVBoxLayout(self.property_panel)
         prop_layout.setContentsMargins(18, 18, 18, 18)
         prop_layout.setSpacing(10)
+
+        prop_layout.addWidget(QLabel("유동화 (Liquify)"))
+        self.combo_liquify_mode = QComboBox()
+        self.combo_liquify_mode.addItems(["밀기 (드래그한 쪽으로 이동)", "복원 (원본으로 되돌리기)"])
+        self.combo_liquify_mode.currentIndexChanged.connect(self._on_property_changed)
+        prop_layout.addWidget(self.combo_liquify_mode)
+
+        prop_layout.addWidget(QLabel("브러시 크기"))
+        self.slider_liquify_size, self.spin_liquify_size = self._add_slider_spin_row(
+            prop_layout, MIN_BRUSH_SIZE, MAX_BRUSH_SIZE, DEFAULT_BRUSH_SIZE
+        )
+        prop_layout.addWidget(QLabel("브러시 강도"))
+        self.slider_liquify_strength, self.spin_liquify_strength = self._add_slider_spin_row(
+            prop_layout, MIN_STRENGTH, MAX_STRENGTH, DEFAULT_STRENGTH
+        )
+        self.btn_liquify_reset = QPushButton("유동화 전체 되돌리기")
+        self.btn_liquify_reset.setToolTip("유동화로 바꾼 부분을 모두 원본으로 되돌립니다")
+        self.btn_liquify_reset.clicked.connect(self._reset_liquify)
+        prop_layout.addWidget(self.btn_liquify_reset)
 
         prop_layout.addWidget(QLabel("Thickness"))
         self.slider_width = QSlider(Qt.Orientation.Horizontal)
@@ -294,6 +330,35 @@ class EditorWindow(QMainWindow):
         )
         main_layout.addWidget(self.property_scroll)
 
+    def _add_slider_spin_row(self, parent_layout, minimum: int, maximum: int, value: int):
+        """Slider and number box that stay in step; both report to _on_property_changed."""
+        row = QHBoxLayout()
+        slider = QSlider(Qt.Orientation.Horizontal)
+        slider.setRange(minimum, maximum)
+        slider.setValue(value)
+        spin = QSpinBox()
+        spin.setRange(minimum, maximum)
+        spin.setValue(value)
+        slider.valueChanged.connect(spin.setValue)
+        spin.valueChanged.connect(slider.setValue)
+        slider.valueChanged.connect(self._on_property_changed)
+        row.addWidget(slider, 1)
+        row.addWidget(spin)
+        parent_layout.addLayout(row)
+        return slider, spin
+
+    def _reset_liquify(self) -> None:
+        tool = self.tools.get(self.btn_liquify)
+        if isinstance(tool, LiquifyTool):
+            tool.reset_all()
+
+    def _step_liquify_size(self, direction: int) -> None:
+        if not self.btn_liquify.isChecked():
+            return
+        value = self.slider_liquify_size.value()
+        step = max(2, round(value * 0.1))
+        self.slider_liquify_size.setValue(value + direction * step)
+
     def _init_top_toolbar(self) -> None:
         toolbar = self.addToolBar("Editor")
         toolbar.setMovable(False)
@@ -334,7 +399,11 @@ class EditorWindow(QMainWindow):
             self.btn_text: TextTool(self.scene, self.history_stack),
             self.btn_spotlight: SpotlightTool(self.scene, self.history_stack),
             self.btn_mosaic: MosaicTool(self.scene, self.history_stack),
+            self.btn_liquify: LiquifyTool(self.scene, self.history_stack),
         }
+        for key, direction in (("[", -1), ("]", 1)):
+            shortcut = QShortcut(QKeySequence(key), self)
+            shortcut.activated.connect(lambda d=direction: self._step_liquify_size(d))
         self._on_tool_selected(self.btn_arrow)
 
     def _line_colors(self) -> list[QColor]:
@@ -561,6 +630,15 @@ class EditorWindow(QMainWindow):
         if isinstance(mosaic_tool, MosaicTool):
             mosaic_tool.current_block_size = int(self.slider_mosaic.value())
 
+        liquify_tool = self.tools.get(self.btn_liquify)
+        if isinstance(liquify_tool, LiquifyTool):
+            liquify_tool.current_size = int(self.slider_liquify_size.value())
+            liquify_tool.current_strength = int(self.slider_liquify_strength.value())
+            liquify_tool.current_mode = (
+                MODE_RESTORE if self.combo_liquify_mode.currentIndex() == 1 else MODE_PUSH
+            )
+            liquify_tool.refresh_ring()
+
         self._apply_style_to_selected_items(width)
 
     def _apply_style_to_selected_items(self, width: float) -> None:
@@ -605,6 +683,9 @@ class EditorWindow(QMainWindow):
         if image.isNull():
             return
 
+        # set_base_image() deletes every annotation, so the undo history of the
+        # previous image would act on deleted items (it crashed the editor).
+        self.history_stack.clear()
         self.scene.set_base_image(image)
         self._fit_pending = True
         QTimer.singleShot(0, self._fit_scene_to_image)

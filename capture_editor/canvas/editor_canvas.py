@@ -26,6 +26,10 @@ class EditorCanvas(QGraphicsView):
         
         # 드래그 앤 드롭 지원
         self.setAcceptDrops(True)
+
+        # 유동화 브러시 원이 커서를 따라다니도록 버튼 없이도 이동 이벤트를 받는다.
+        self.setMouseTracking(True)
+        self.viewport().setMouseTracking(True)
         
         # 상태 변수
         self._is_panning = False
@@ -91,6 +95,12 @@ class EditorCanvas(QGraphicsView):
         else:
             super().mouseReleaseEvent(event)
             
+    def leaveEvent(self, event):
+        scene = self.scene()
+        if scene is not None and hasattr(scene, "pointer_left"):
+            scene.pointer_left()
+        super().leaveEvent(event)
+
     def dragEnterEvent(self, event: QDragEnterEvent):
         if event.mimeData().hasUrls():
             event.acceptProposedAction()

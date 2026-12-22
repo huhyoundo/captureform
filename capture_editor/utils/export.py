@@ -30,8 +30,16 @@ def export_scene_to_image(scene: QGraphicsScene, background_rect: QRectF = None)
     painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
     painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
     
-    scene.render(painter, target=QRectF(image.rect()), source=source_rect)
-    painter.end()
+    # Screen-only helpers (liquify brush ring) must not end up in the file.
+    overlays = [it for it in scene.items() if getattr(it, "is_ui_overlay", False) and it.isVisible()]
+    for it in overlays:
+        it.setVisible(False)
+    try:
+        scene.render(painter, target=QRectF(image.rect()), source=source_rect)
+    finally:
+        painter.end()
+        for it in overlays:
+            it.setVisible(True)
     
     return image
 
